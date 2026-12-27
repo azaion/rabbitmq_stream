@@ -22,8 +22,10 @@ A consumer for [RabbitMQ streams](https://www.rabbitmq.com/docs/streams) in pure
 ## Install
 
 ```bash
-blood pkg add github:azaion/rabbitmq_stream@v0.0.1
+blood pkg add github:azaion/rabbitmq_stream@v0.0.1 --caps Net
 ```
+
+`--caps Net` allows the package to use the network, and nothing else.
 
 ## Use
 
