@@ -1,0 +1,98 @@
+/// The messages of a delivery: a chunk of plain messages and of compressed batches.
+namespace rabbitmq_stream
+
+/// Goes through the messages of one `DELIVER` frame. It holds no copy of the frame: pass the same frame to every call.
+pub struct Delivery {
+    /// Offset of the first message, and how many there are. For a subscription from `Last`, `first + records` is the end.
+    pub first: u64
+    pub records: u64
+    entries: u64
+    at: u64
+    offset: u64
+    plain: Vec<u8>
+    plain_at: u64
+    plain_left: u64
+}
+
+/// Where a message is: `Delivery.bytes` gives its bytes.
+@derive(Copy)
+pub struct Place {
+    pub offset: u64
+    unzipped: bool
+    at: u64
+    size: u64
+}
+
+/// Checks the header and the checksum of a `DELIVER` frame.
+pub fn Delivery.open(frame: [u8]) -> Delivery fails { ProtocolError } {
+    need(frame, 0, 53)?
+    if u16_at(frame, 0)? != DELIVER { fail ProtocolError { what: "not a delivery" } }
+    if frame[5] != 0x50 { fail ProtocolError { what: "a chunk of an unknown version" } }
+    if frame[6] != 0 { fail ProtocolError { what: "a chunk of an unknown type" } }
+    let size = u32_at(frame, 41)?.to_u64()
+    need(frame, 53, size)?
+    if std.hash.crc32(frame[53..53 + size]) != u32_at(frame, 37)? {
+        fail ProtocolError { what: "a chunk with a wrong checksum" }
+    }
+    let first = u64_at(frame, 29)?
+    Delivery {
+        first,
+        records: u32_at(frame, 9)?.to_u64(),
+        entries: u16_at(frame, 7)?.to_u64(),
+        at: 53,
+        offset: first,
+        plain: [],
+        plain_at: 0,
+        plain_left: 0,
+    }
+}
+
+/// The next message, or `.None` after the last one.
+pub fn Delivery.next(mut d: Delivery, frame: [u8]) -> Option<Place> fails { ProtocolError } {
+    while true {
+        if d.plain_left > 0 {
+            let size = u32_at(d.plain, d.plain_at)?.to_u64()
+            need(d.plain, d.plain_at + 4, size)?
+            let place = Place { offset: d.offset, unzipped: true, at: d.plain_at + 4, size }
+            d.plain_at += 4 + size
+            d.plain_left -= 1
+            d.offset += 1
+            return .Some(place)
+        }
+        if d.entries == 0 { return .None }
+        d.entries -= 1
+        need(frame, d.at, 4)?
+        if frame[d.at] < 0x80 {
+            let size = u32_at(frame, d.at)?.to_u64()
+            need(frame, d.at + 4, size)?
+            let place = Place { offset: d.offset, unzipped: false, at: d.at + 4, size }
+            d.at += 4 + size
+            d.offset += 1
+            return .Some(place)
+        }
+        // Several messages in one entry: kind, count, two sizes, contents.
+        let size = u32_at(frame, d.at + 7)?.to_u64()
+        need(frame, d.at + 11, size)?
+        let contents = frame[d.at + 11..d.at + 11 + size]
+        d.plain = match (frame[d.at] >> 4) & 7 {
+            0 => contents.to_vec(),
+            1 => unzip(contents, u32_at(frame, d.at + 3)?.to_u64())?,
+            _ => fail ProtocolError { what: "messages in an unsupported compression" },
+        }
+        d.plain_at = 0
+        d.plain_left = u16_at(frame, d.at + 1)?.to_u64()
+        d.at += 11 + size
+    }
+    .None
+}
+
+/// The message at `place`, encoded as AMQP 1.0: `Message.decode` reads it. Only for the place `next` gave last.
+pub fn Delivery.bytes(d: Delivery, frame: [u8], place: Place) -> [u8] {
+    if place.unzipped { d.plain[place.at..place.at + place.size] } else { frame[place.at..place.at + place.size] }
+}
+
+fn unzip(contents: [u8], size: u64) -> Vec<u8> fails { ProtocolError } {
+    let plain = std.compress.gzip.decompress(contents, size) ?? fail ProtocolError { what: "a compressed entry that cannot be read" }
+    if plain.len() != size { fail ProtocolError { what: "a compressed entry of a wrong size" } }
+    plain
+}

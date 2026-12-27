@@ -1,0 +1,140 @@
+namespace rabbitmq_stream
+
+/// A message with a text property, a number property and a body.
+fn encoded(value: str, body: str) -> std.bytes.Bytes {
+    let map = std.bytes.Bytes.new()
+    map.push_byte(4) // two pairs
+    for text in ["kind", value.clone()] {
+        map.push_byte(0xA1)
+        map.push_byte(text.len().to_u8())
+        map.push_str(text)
+    }
+    map.push_bytes([0xA1, 1, 0x6E, 0x54, 7]) // n: 7
+    let m = std.bytes.Bytes.new()
+    m.push_bytes([0, 0x53, 0x74, 0xC1])
+    m.push_byte(map.len().to_u8())
+    m.push_bytes(map.view_of())
+    m.push_bytes([0, 0x53, 0x75, 0xB0])
+    m.push_u32_be(body.len().to_u32())
+    m.push_str(body)
+    m
+}
+
+fn sized(messages: Vec<str>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for text in messages {
+        let m = encoded("test", text)
+        b.push_u32_be(m.len().to_u32())
+        b.push_bytes(m.view_of())
+    }
+    b
+}
+
+/// A frame as the broker sends it, from its key on.
+fn delivery(entries: u16, records: u32, first: u64, data: std.bytes.Bytes) -> std.bytes.Bytes {
+    let f = std.bytes.Bytes.new()
+    f.push_u16_be(DELIVER)
+    f.push_u16_be(1)
+    f.push_bytes([1, 0x50, 0])
+    f.push_u16_be(entries)
+    f.push_u32_be(records)
+    f.push_u64_be(0)
+    f.push_u64_be(1)
+    f.push_u64_be(first)
+    f.push_u32_be(std.hash.crc32(data.view_of()))
+    f.push_u32_be(data.len().to_u32())
+    f.push_u32_be(0)
+    f.push_u32_be(0)
+    f.push_bytes(data.view_of())
+    f
+}
+
+/// Two plain messages, then a gzip batch of two.
+fn mixed() -> std.bytes.Bytes {
+    let data = sized(["one", "two"])
+    let plain = sized(["three", "four"])
+    let packed = std.compress.gzip.compress(plain.view_of())
+    data.push_byte(0x90)
+    data.push_u16_be(2)
+    data.push_u32_be(plain.len().to_u32())
+    data.push_u32_be(packed.len().to_u32())
+    data.push_bytes(packed)
+    delivery(3, 4, 100, data)
+}
+
+fn bodies(frame: [u8]) -> str fails { ProtocolError } {
+    let d = Delivery.open(frame)?
+    let all = ""
+    while d.next(frame)? is .Some(place) {
+        let m = Message.decode(d.bytes(frame, place))?
+        all.push("${place.offset}=${std.text.from_utf8_slice(m.body.view_of()) ?? "?"} ")
+    }
+    all
+}
+
+test "plain messages and a gzip batch, with their offsets" {
+    let frame = mixed()
+    assert bodies(frame.view_of())? == "100=one 101=two 102=three 103=four "
+    let d = Delivery.open(frame.view_of())?
+    assert d.first + d.records == 104
+}
+
+test "properties that are texts" {
+    let m = Message.decode(encoded("Created", "x").view_of())?
+    assert m.property("kind") == .Some("Created")
+    assert m.property("n") is .None
+    assert m.property("other") is .None
+}
+
+test "a damaged or cut frame is an error, never a wrong message" {
+    let frame = mixed()
+    let data = frame.view_of()
+    for n in 0..data.len() {
+        let cut: Option<str> = try bodies(data[0..n])
+        assert cut is .None
+    }
+    let bent = std.bytes.Bytes.new()
+    bent.push_bytes(data[0..data.len() - 1])
+    bent.push_byte(data[data.len() - 1] ^ 1)
+    let read: Option<str> = try bodies(bent.view_of())
+    assert read is .None
+}
+
+test "a cut message is an error" {
+    let m = encoded("Created", "body")
+    let readable: u64 = 0
+    for n in 1..m.len() {
+        let cut: Option<Message> = try Message.decode(m.view_of()[0..n])
+        if cut is .Some(c) { readable += 1 + c.body.len() }
+    }
+    assert readable == 1 // cut exactly between the properties and the body: a message without a body
+}
+
+test "a frame is complete only with all its bytes" {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(6)
+    b.push_bytes([0, 23, 0, 1, 9])
+    assert next_frame(b.view_of(), 0)? is .None
+    b.push_byte(9)
+    assert next_frame(b.view_of(), 0)? == .Some(6)
+}
+
+test "a chunk of 280 MB with ten messages of 28 MB" {
+    let one = std.bytes.Bytes.new()
+    one.push_bytes([0, 0x53, 0x75, 0xB0])
+    one.push_u32_be(28_000_000)
+    one.push_bytes(Vec.filled(28_000_000, 7u8))
+    let data = std.bytes.Bytes.new()
+    for _ in 0..10 {
+        data.push_u32_be(one.len().to_u32())
+        data.push_bytes(one.view_of())
+    }
+    let frame = delivery(10, 10, 5, data)
+    let d = Delivery.open(frame.view_of())?
+    let count: u64 = 0
+    while d.next(frame.view_of())? is .Some(place) {
+        assert Message.decode(d.bytes(frame.view_of(), place))?.body.len() == 28_000_000
+        count += 1
+    }
+    assert count == 10
+}

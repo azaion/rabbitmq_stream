@@ -1,0 +1,79 @@
+/// The AMQP 1.0 message format: the application properties that are texts, and the body.
+namespace rabbitmq_stream
+
+pub struct Message {
+    /// Application properties whose value is a text or bytes that are UTF-8, in their order. Others are left out.
+    pub properties: Vec<(str, str)>
+    /// The data sections, one after the other.
+    pub body: std.bytes.Bytes
+}
+
+pub fn Message.property(m: Message, key: str) -> Option<str> {
+    for p in m.properties { if p.0 == key { return .Some(p.1.clone()) } }
+    .None
+}
+
+/// Where the value that begins at `at` ends.
+fn value_end(d: [u8], at: u64) -> u64 fails { ProtocolError } {
+    need(d, at, 1)?
+    let code = d[at]
+    if code == 0 { return value_end(d, value_end(d, at + 1)?)? }
+    let end = match code >> 4 {
+        0x4 => at + 1,
+        0x5 => at + 2,
+        0x6 => at + 3,
+        0x7 => at + 5,
+        0x8 => at + 9,
+        0x9 => at + 17,
+        0xA | 0xC | 0xE => {
+            need(d, at + 1, 1)?
+            at + 2 + d[at + 1].to_u64()
+        }
+        0xB | 0xD | 0xF => at + 5 + u32_at(d, at + 1)?.to_u64(),
+        _ => fail ProtocolError { what: "an unknown AMQP type" },
+    }
+    need(d, at, end - at)?
+    end
+}
+
+/// Where the contents of a text or binary value begin.
+fn contents_at(d: [u8], at: u64) -> u64 fails { ProtocolError } {
+    need(d, at, 1)?
+    match d[at] >> 4 {
+        0xA => at + 2,
+        0xB => at + 5,
+        _ => fail ProtocolError { what: "a property or body of an unexpected type" },
+    }
+}
+
+pub fn Message.decode(d: [u8]) -> Message fails { ProtocolError } {
+    let m = Message { properties: [], body: std.bytes.Bytes.new() }
+    let at: u64 = 0
+    while at < d.len() {
+        need(d, at, 3)?
+        if d[at] != 0 { fail ProtocolError { what: "not an AMQP message" } }
+        let section = d[value_end(d, at + 1)? - 1]
+        let value = value_end(d, at + 1)?
+        let end = value_end(d, value)?
+        if section == 0x75 {
+            m.body.push_bytes(d[contents_at(d, value)?..end])
+        } else if section == 0x74 {
+            let wide = d[value] == 0xD1
+            if !wide && d[value] != 0xC1 { fail ProtocolError { what: "properties of an unexpected type" } }
+            let p = if wide { value + 9 } else { value + 3 }
+            while p < end {
+                let key_end = value_end(d, p)?
+                let text_end = value_end(d, key_end)?
+                let kind = d[key_end] >> 4
+                if kind == 0xA || kind == 0xB {
+                    let key: Option<str> = try std.text.from_utf8_slice(d[contents_at(d, p)?..key_end])
+                    let text: Option<str> = try std.text.from_utf8_slice(d[contents_at(d, key_end)?..text_end])
+                    if key is .Some(k) { if text is .Some(v) { m.properties.push((k.clone(), v.clone())) } }
+                }
+                p = text_end
+            }
+        }
+        at = end
+    }
+    m
+}

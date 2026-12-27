@@ -1,0 +1,48 @@
+/// Prints offset and size of the messages in a stream, up to its present end.
+///   RABBITMQ_ADDRESS (an IP address), RABBITMQ_USER, RABBITMQ_PASS, STREAM
+namespace example
+
+fn run() needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.sys.DnsError, Malformed, rabbitmq_stream.ProtocolError } {
+    let user = std.sys.Env.var("RABBITMQ_USER") ?? "guest"
+    let password = std.sys.Env.var("RABBITMQ_PASS") ?? "guest"
+    let stream = std.sys.Env.var("STREAM") ?? "test"
+    let end = read(user, password, stream, .Last, 0)?
+    let _ = read(user, password, stream, .First, end)?
+}
+
+/// Until `end`, or with 0 only the first delivery. Answers the offset after the last message.
+fn read(user: str, password: str, stream: str, from: rabbitmq_stream.From, end: u64) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.sys.DnsError, Malformed, rabbitmq_stream.ProtocolError } {
+    let host = std.sys.Env.var("RABBITMQ_ADDRESS") ?? "127.0.0.1"
+    let addresses = std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(host)?, 5552)?
+    let fd = std.sys.Net.connect(addresses[0], .Some(std.os.Timespec { sec: 10, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    rabbitmq_stream.login(fd, mut rx, user, password, "/")?
+    rabbitmq_stream.subscribe(fd, mut rx, stream, from)?
+    while true {
+        while rabbitmq_stream.next_frame(rx.view_of(), 0)? is .Some(size) {
+            let frame = rx.view_of()[4..4 + size]
+            if rabbitmq_stream.key_of(frame)? == rabbitmq_stream.DELIVER {
+                rabbitmq_stream.give_credit(fd)?
+                let d = rabbitmq_stream.Delivery.open(frame)?
+                if end == 0 { return d.first + d.records }
+                while d.next(frame)? is .Some(place) {
+                    let m = rabbitmq_stream.Message.decode(d.bytes(frame, place))?
+                    std.sys.Stdio.write_out("${place.offset}: ${m.body.len()} bytes, ${m.properties.len()} properties\n")?
+                }
+                if d.first + d.records >= end { return end }
+            }
+            rx.consume(4 + size)
+        }
+        if std.sys.Net.recv_upto(fd, mut rx, 65536)? == 0 { fail rabbitmq_stream.ProtocolError { what: "the broker closed the connection" } }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Env } {
+    let done: Option<()> = try run()
+    if done is .Some(_) { return 0 }
+    std.sys.Stdio.eprintln("cannot read the stream")
+    1
+}

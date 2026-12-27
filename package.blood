@@ -1,0 +1,7 @@
+/// `rabbitmq_stream`: a consumer for RabbitMQ streams (port 5552) in pure Blood, with a decoder for the AMQP 1.0 message format.
+/// No FFI, no `unsafe`, no dependencies. No publishing and no TLS yet.
+Package {
+    name: "rabbitmq_stream"
+    version: "0.0.1"
+    caps: [.Net]
+}

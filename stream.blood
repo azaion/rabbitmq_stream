@@ -1,0 +1,172 @@
+/// The part of the RabbitMQ stream protocol that a consumer needs.
+namespace rabbitmq_stream
+
+/// The peer sent something unexpected, or refused a request. `what` is a sentence for the log.
+pub struct ProtocolError { pub what: str }
+
+const PEER_PROPERTIES: u16 = 17
+const SASL_HANDSHAKE: u16 = 18
+const SASL_AUTHENTICATE: u16 = 19
+const TUNE: u16 = 20
+const OPEN: u16 = 21
+const SUBSCRIBE: u16 = 7
+pub const DELIVER: u16 = 8
+const CREDIT: u16 = 9
+pub const METADATA_UPDATE: u16 = 16
+pub const CLOSE: u16 = 22
+pub const HEARTBEAT: u16 = 23
+const RESPONSE: u16 = 0x8000
+const INITIAL_CREDIT: u16 = 10
+const READ_CHUNK: u64 = 1_048_576
+
+/// Where a subscription begins. The broker sends whole chunks, so with `Offset` the first messages can be older.
+@derive(Copy)
+pub enum From {
+    /// The oldest message the stream still has.
+    First,
+    /// The newest chunk. Its last message is the end of the stream.
+    Last,
+    /// Only what arrives from now on.
+    Next,
+    Offset(u64),
+}
+
+fn put_string(mut b: std.bytes.Bytes, s: str) {
+    b.push_u16_be(s.len().to_u16())
+    b.push_str(s)
+}
+
+/// A frame: its size, key, version 1 and what `body` holds.
+fn frame(key: u16, body: std.bytes.Bytes) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(body.len() + 8)
+    b.push_u32_be((body.len() + 4).to_u32())
+    b.push_u16_be(key)
+    b.push_u16_be(1)
+    b.push_bytes(body.view_of())
+    b
+}
+
+fn need(data: [u8], at: u64, n: u64) fails { ProtocolError } {
+    if at > data.len() || data.len() - at < n { fail ProtocolError { what: "a message or frame ends too early" } }
+}
+
+fn u16_at(data: [u8], at: u64) -> u16 fails { ProtocolError } {
+    need(data, at, 2)?
+    std.bytes.load_u16_be(data, at)
+}
+
+fn u32_at(data: [u8], at: u64) -> u32 fails { ProtocolError } {
+    need(data, at, 4)?
+    std.bytes.load_u32_be(data, at)
+}
+
+fn u64_at(data: [u8], at: u64) -> u64 fails { ProtocolError } {
+    let high = u32_at(data, at)?.to_u64()
+    let low = u32_at(data, at + 4)?.to_u64()
+    (high << 32) | low
+}
+
+/// Waits for the answer to a request of the login.
+fn answer(fd: std.os.Fd, mut rx: std.bytes.Bytes, key: u16) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, ProtocolError } {
+    while true {
+        if next_frame(rx.view_of(), 0)? is .Some(size) {
+            let got = std.bytes.Bytes.new()
+            got.push_bytes(rx.view_of()[4..4 + size])
+            rx.consume(4 + size)
+            if u16_at(got.view_of(), 0)? == key { return got }
+            continue
+        }
+        if std.sys.Net.recv_upto(fd, mut rx, READ_CHUNK)? == 0 {
+            fail ProtocolError { what: "the broker closed the connection during the login" }
+        }
+    }
+    fail ProtocolError { what: "no answer" }
+}
+
+fn request(fd: std.os.Fd, mut rx: std.bytes.Bytes, key: u16, body: std.bytes.Bytes, what: str) needs { std.sys.Net } fails { std.sys.IoError, ProtocolError } {
+    std.sys.Net.send(fd, frame(key, body).view_of())?
+    let got = answer(fd, mut rx, RESPONSE | key)?
+    let code = u16_at(got.view_of(), 8)?
+    if code != 1 { fail ProtocolError { what: "$what refused, code $code" } }
+}
+
+/// The size of the frame that begins at `at`, when all of it is there. The frame itself follows its 4 bytes of size.
+pub fn next_frame(data: [u8], at: u64) -> Option<u64> fails { ProtocolError } {
+    if data.len() - at < 4 { return .None }
+    let size = std.bytes.load_u32_be(data, at).to_u64()
+    // No upper limit: a chunk of large messages can have hundreds of MB.
+    if size < 4 { fail ProtocolError { what: "a frame of $size bytes" } }
+    if data.len() - at - 4 < size { return .None }
+    .Some(size)
+}
+
+/// Everything from the first contact to the virtual host. `rx` keeps what has been received and not used yet: pass the same
+/// buffer to every call on this connection.
+pub fn login(fd: std.os.Fd, mut rx: std.bytes.Bytes, user: str, password: str, vhost: str) needs { std.sys.Net } fails { std.sys.IoError, ProtocolError } {
+    let properties = std.bytes.Bytes.new()
+    properties.push_u32_be(1)
+    properties.push_u32_be(1)
+    put_string(mut properties, "product")
+    put_string(mut properties, "blood-rabbitmq-stream")
+    request(fd, mut rx, PEER_PROPERTIES, properties, "the connection")?
+
+    let handshake = std.bytes.Bytes.new()
+    handshake.push_u32_be(2)
+    request(fd, mut rx, SASL_HANDSHAKE, handshake, "the login")?
+
+    let plain = std.bytes.Bytes.new()
+    plain.push_u32_be(3)
+    put_string(mut plain, "PLAIN")
+    plain.push_u32_be((user.len() + password.len() + 2).to_u32())
+    plain.push_byte(0)
+    plain.push_str(user)
+    plain.push_byte(0)
+    plain.push_str(password)
+    request(fd, mut rx, SASL_AUTHENTICATE, plain, "the login")?
+
+    let tune = answer(fd, mut rx, TUNE)?
+    let agreed = std.bytes.Bytes.new()
+    agreed.push_u32_be(u32_at(tune.view_of(), 4)?)
+    agreed.push_u32_be(u32_at(tune.view_of(), 8)?)
+    std.sys.Net.send(fd, frame(TUNE, agreed).view_of())?
+
+    let open = std.bytes.Bytes.new()
+    open.push_u32_be(4)
+    put_string(mut open, vhost)
+    request(fd, mut rx, OPEN, open, "the virtual host")?
+}
+
+/// One subscription per connection. The broker may send ten chunks; `give_credit` allows one more.
+pub fn subscribe(fd: std.os.Fd, mut rx: std.bytes.Bytes, stream: str, from: From) needs { std.sys.Net } fails { std.sys.IoError, ProtocolError } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(5)
+    b.push_byte(1)
+    put_string(mut b, stream)
+    match from {
+        .Offset(n) => {
+            b.push_u16_be(4)
+            b.push_u64_be(n)
+        }
+        .First => b.push_u16_be(1),
+        .Last => b.push_u16_be(2),
+        .Next => b.push_u16_be(3),
+    }
+    b.push_u16_be(INITIAL_CREDIT)
+    request(fd, mut rx, SUBSCRIBE, b, "the subscription to $stream")?
+}
+
+/// Call it once for each delivery, or the broker stops sending.
+pub fn give_credit(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(1)
+    b.push_u16_be(1)
+    std.sys.Net.send(fd, frame(CREDIT, b).view_of())?
+}
+
+/// Call it at least every 30 seconds, or the broker may close the connection.
+pub fn heartbeat(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, frame(HEARTBEAT, std.bytes.Bytes.new()).view_of())?
+}
+
+/// What a frame is about: compare it with `DELIVER`, `CLOSE`, `METADATA_UPDATE` and `HEARTBEAT`.
+pub fn key_of(frame: [u8]) -> u16 fails { ProtocolError } { u16_at(frame, 0)? }
