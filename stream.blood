@@ -12,10 +12,14 @@ const OPEN: u16 = 21
 const SUBSCRIBE: u16 = 7
 pub const DELIVER: u16 = 8
 const CREDIT: u16 = 9
+const UNSUBSCRIBE: u16 = 12
+const STATS: u16 = 28
 pub const METADATA_UPDATE: u16 = 16
 pub const CLOSE: u16 = 22
 pub const HEARTBEAT: u16 = 23
 const RESPONSE: u16 = 0x8000
+/// The answer to `ask_newest`: read it with `newest_offset`.
+pub const NEWEST: u16 = 0x801C
 const INITIAL_CREDIT: u16 = 10
 const READ_CHUNK: u64 = 1_048_576
 
@@ -66,7 +70,7 @@ fn u64_at(data: [u8], at: u64) -> u64 fails { ProtocolError } {
     (high << 32) | low
 }
 
-/// Waits for the answer to a request of the login.
+/// Waits for the answer to a request. Other frames that come first are dropped.
 fn answer(fd: std.os.Fd, mut rx: std.bytes.Bytes, key: u16) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, ProtocolError } {
     while true {
         if next_frame(rx.view_of(), 0)? is .Some(size) {
@@ -77,7 +81,7 @@ fn answer(fd: std.os.Fd, mut rx: std.bytes.Bytes, key: u16) -> std.bytes.Bytes n
             continue
         }
         if std.sys.Net.recv_upto(fd, mut rx, READ_CHUNK)? == 0 {
-            fail ProtocolError { what: "the broker closed the connection during the login" }
+            fail ProtocolError { what: "the broker closed the connection" }
         }
     }
     fail ProtocolError { what: "no answer" }
@@ -155,6 +159,49 @@ pub fn subscribe(fd: std.os.Fd, mut rx: std.bytes.Bytes, stream: str, from: From
     request(fd, mut rx, SUBSCRIBE, b, "the subscription to $stream")?
 }
 
+/// Ends the subscription and keeps the connection, so that `subscribe` can follow later. Deliveries that arrive before the
+/// broker's answer are dropped: remember the offset after the last message you handled, and subscribe from there.
+pub fn unsubscribe(fd: std.os.Fd, mut rx: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError, ProtocolError } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(6)
+    b.push_byte(1)
+    request(fd, mut rx, UNSUBSCRIBE, b, "the end of the subscription")?
+}
+
+/// Asks for the newest message of the stream. The answer comes as a frame of its own, `NEWEST`, between the deliveries.
+pub fn ask_newest(fd: std.os.Fd, stream: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(7)
+    put_string(mut b, stream)
+    std.sys.Net.send(fd, frame(STATS, b).view_of())?
+}
+
+/// Offset of the newest message, or `.None` when the stream is empty. A broker older than RabbitMQ 4.3 may tell only where
+/// its newest chunk begins: then it is the offset of that chunk's first message.
+pub fn newest_offset(frame: [u8]) -> Option<u64> fails { ProtocolError } {
+    let code = u16_at(frame, 8)?
+    if code != 1 { fail ProtocolError { what: "the statistics of the stream refused, code $code" } }
+    let left = u32_at(frame, 10)?
+    let at: u64 = 14
+    let message: Option<u64> = .None
+    let chunk: Option<u64> = .None
+    while left > 0 {
+        let size = u16_at(frame, at)?.to_u64()
+        need(frame, at + 2, size + 8)?
+        let name = frame[at + 2..at + 2 + size]
+        let value = u64_at(frame, at + 2 + size)?
+        if name == std.bytes.of_str("committed_offset") { message = .Some(value) }
+        if name == std.bytes.of_str("committed_chunk_id") { chunk = .Some(value) }
+        at += 2 + size + 8
+        left -= 1
+    }
+    let newest = if message.is_some() { message } else { chunk }
+    if newest is .Some(offset) {
+        return if offset >> 63 == 1 { .None } else { .Some(offset) } // -1 means empty
+    }
+    fail ProtocolError { what: "the broker does not tell the newest message" }
+}
+
 /// Call it once for each delivery, or the broker stops sending.
 pub fn give_credit(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
     let b = std.bytes.Bytes.new()
@@ -168,5 +215,5 @@ pub fn heartbeat(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } 
     std.sys.Net.send(fd, frame(HEARTBEAT, std.bytes.Bytes.new()).view_of())?
 }
 
-/// What a frame is about: compare it with `DELIVER`, `CLOSE`, `METADATA_UPDATE` and `HEARTBEAT`.
+/// What a frame is about: compare it with `DELIVER`, `NEWEST`, `CLOSE`, `METADATA_UPDATE` and `HEARTBEAT`.
 pub fn key_of(frame: [u8]) -> u16 fails { ProtocolError } { u16_at(frame, 0)? }

@@ -2,13 +2,14 @@
 
 A consumer for [RabbitMQ streams](https://www.rabbitmq.com/docs/streams) in pure Blood, and a decoder for the AMQP 1.0 message format they use. No FFI, no `unsafe`, no dependencies.
 
-**Version 0.0.1, made with Blood 0.0.25.** Blood changes between versions, and so may this. Tested with RabbitMQ 4.3.0: on a stream of more than 100,000 messages, with chunks of over 250 MB, it gave the same result as the Python client `rstream`.
+**Version 0.0.2, made with Blood 0.0.25.** Blood changes between versions, and so may this. Tested with RabbitMQ 4.3.0: on a stream of more than 100,000 messages, with chunks of over 250 MB, it gave the same result as the Python client `rstream`.
 
 ## What it does
 
-- `login`, `subscribe` (from the first, the last or the next message, or an offset), `give_credit`, `heartbeat`
+- `login`, `subscribe` (from the first, the last or the next message, or an offset), `give_credit`, `heartbeat`, `unsubscribe`
+- `ask_newest` and `newest_offset`: the offset of the newest message, to see how far behind you are
 - `next_frame` and `key_of`: takes the received bytes apart; you own the socket, the buffer and the loop
-- `Delivery`: the messages of a chunk with their offsets; plain, uncompressed batches and gzip batches; checks the checksum
+- `Delivery`: the messages of a chunk with their offsets and the time they were written; plain, uncompressed batches and gzip batches; checks the checksum
 - `Message`: text properties and body
 
 ## What it does not do yet
@@ -22,7 +23,7 @@ A consumer for [RabbitMQ streams](https://www.rabbitmq.com/docs/streams) in pure
 ## Install
 
 ```bash
-blood pkg add github:azaion/rabbitmq_stream@v0.0.1 --caps Net
+blood pkg add github:azaion/rabbitmq_stream@v0.0.2 --caps Net
 ```
 
 `--caps Net` allows the package to use the network, and nothing else.
@@ -56,6 +57,8 @@ while true {
 - Send `heartbeat` at least every 30 seconds, also while nothing arrives: wait with `std.sys.Poll` and a time limit instead of a bare `recv_upto`.
 - `CLOSE` and `METADATA_UPDATE` mean that the subscription is over.
 - `rx` grows to the size of the largest chunk.
+- To pause, call `unsubscribe` and go on sending heartbeats; to resume, `subscribe` at your next offset. `unsubscribe` drops the deliveries you have not handled yet, so nothing is lost and nothing comes twice.
+- The answer to `ask_newest` comes between the deliveries, as a frame with the key `NEWEST`: give it to `newest_offset`. Brokers older than RabbitMQ 4.3 may tell only where their newest chunk begins.
 
 [`example/`](example/main.blood) prints offset and size of every message in a stream:
 

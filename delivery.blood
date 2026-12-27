@@ -6,6 +6,8 @@ pub struct Delivery {
     /// Offset of the first message, and how many there are. For a subscription from `Last`, `first + records` is the end.
     pub first: u64
     pub records: u64
+    /// When the publisher's broker wrote the chunk: milliseconds since 1970, UTC.
+    pub written_ms: u64
     entries: u64
     at: u64
     offset: u64
@@ -38,6 +40,7 @@ pub fn Delivery.open(frame: [u8]) -> Delivery fails { ProtocolError } {
     Delivery {
         first,
         records: u32_at(frame, 9)?.to_u64(),
+        written_ms: u64_at(frame, 13)?,
         entries: u16_at(frame, 7)?.to_u64(),
         at: 53,
         offset: first,
